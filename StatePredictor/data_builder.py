@@ -1,232 +1,456 @@
-import os
-import json
-import math
-from dataclasses import dataclass, asdict
-from typing import Optional, Sequence, Literal, Dict, Tuple
+# dataset_builder.py
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Callable, Dict, Optional, Tuple, Any, List
 
 import numpy as np
-import pandas as pd
+import torch
+from torch.utils.data import Dataset
+import json
+from pathlib import Path
 
+from Simulator.environment import NetworkSlicingEnv
+from Simulator.config import Config
 
-TrigMode = Literal["sin", "cos", "both"]
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(message)s",
+)
+logger = logging.getLogger("data-builder")
+# ============================================================
+# 1. Common containers
+# ============================================================
+
+@dataclass
+class TimeSeriesData:
+    """
+    Raw continuous time-series container.
+    states: (T, D)
+    """
+    states: np.ndarray
+    meta: Dict[str, Any]
 
 
 @dataclass
-class TrigDatasetMeta:
-    T: int
-    dt: float
-    n_inputs: int
-    mode: TrigMode
-    omegas_rad_per_step: list
-    phis_rad: list
-    amps: list
-    noise_std: float
-    seed: int
-    split_train: float
-    split_val: float
-    split_test: float
-    columns: list
+class DatasetSplits:
+    raw: TimeSeriesData
+    train: Dataset
+    val: Dataset
+    test: Dataset
+
+    def save(self, dir_path: str) -> None:
+        """
+        Save raw continuous time-series + metadata needed to reproduce splits & windows.
+
+        Files written:
+          - states.npy
+          - meta.json
+        """
+        p = Path(dir_path)
+        p.mkdir(parents=True, exist_ok=True)
+
+        # 1) raw states
+        np.save(p / "states.npy", self.raw.states.astype(np.float32, copy=False))
+
+        # 2) meta (json-serializable)
+        meta = self.raw.meta.copy()
+
+        # ensure JSON serializable
+        def _to_jsonable(x):
+            if isinstance(x, (np.ndarray,)):
+                return x.tolist()
+            if isinstance(x, (np.floating, np.integer)):
+                return x.item()
+            return x
+
+        meta = {k: _to_jsonable(v) for k, v in meta.items()}
+
+        with open(p / "meta.json", "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2, ensure_ascii=False)
+
+    @staticmethod
+    def load(
+        dir_path: str,
+        window_size: int,
+        stride: int = 1,
+        split: Optional[Tuple[float, float, float]] = None,
+        standardize: Optional[bool] = None,
+    ) -> "DatasetSplits":
+        """
+        Load raw states + meta, then rebuild train/val/test window datasets.
+
+        Notes:
+        - If split/standardize is not provided, tries to read from meta.json.
+        - This recreates window datasets deterministically (contiguous split).
+        """
+        p = Path(dir_path)
+        states = np.load(p / "states.npy").astype(np.float32, copy=False)
+
+        with open(p / "meta.json", "r", encoding="utf-8") as f:
+            meta = json.load(f)
+
+        # pick defaults from meta if not supplied
+        if split is None:
+            split = tuple(meta.get("split", (0.7, 0.15, 0.15)))  # type: ignore
+        if standardize is None:
+            standardize = bool(meta.get("standardize", True))
+
+        raw = TimeSeriesData(states=states, meta=meta)
+
+        train_s, val_s, test_s = split_contiguous(states, *split)
+
+        train_ds, val_ds, test_ds, scaler = build_datasets(
+            train_s,
+            val_s,
+            test_s,
+            window_size=window_size,
+            stride=stride,
+            standardize=standardize,
+        )
+
+        # if we recompute scaler, store it back into meta (optional)
+        if scaler is not None:
+            raw.meta["train_mean"] = scaler.mean_.tolist()
+            raw.meta["train_std"] = scaler.std_.tolist()
+
+        return DatasetSplits(raw=raw, train=train_ds, val=val_ds, test=test_ds)
 
 
-class TrigonometricThreeInputDatasetBuilder:
+# ============================================================
+# 2. Normalization (fit on train only)
+# ============================================================
+
+class Standardizer:
+    def __init__(self, eps: float = 1e-8):
+        self.eps = eps
+        self.mean_: Optional[np.ndarray] = None
+        self.std_: Optional[np.ndarray] = None
+
+    def fit(self, x: np.ndarray):
+        self.mean_ = x.mean(axis=0)
+        self.std_ = x.std(axis=0)
+        return self
+
+    def transform(self, x: np.ndarray) -> np.ndarray:
+        if self.mean_ is None:
+            raise RuntimeError("Standardizer not fitted")
+        return (x - self.mean_) / (self.std_ + self.eps)
+
+    def inverse_transform(self, x):
+        if self.mean_ is None:
+            raise RuntimeError("Standardizer not fitted")
+        return x * (self.std_ + self.eps) + self.mean_
+
+    def to_dict(self):
+        if self.mean_ is None or self.std_ is None:
+            raise RuntimeError("Standardizer not fitted")
+        return {"eps": self.eps, "mean": self.mean_.tolist(), "std": self.std_.tolist()}
+
+    def save(self, path: str):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2)
+
+    @staticmethod
+    def load(path: str) -> "Standardizer":
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        s = Standardizer(eps=float(d["eps"]))
+        s.mean_ = np.array(d["mean"], dtype=np.float32)
+        s.std_ = np.array(d["std"], dtype=np.float32)
+        return s
+# ============================================================
+# 3. Sliding-window dataset (core)
+# ============================================================
+
+class NextStateWindowDataset(Dataset):
     """
-    Build a synthetic 3-input time-series dataset using trig operators.
+    Continuous sequence → sliding windows
 
-    Each input i is parameterized by amplitude A_i, angular frequency omega_i,
-    and phase shift phi_i. Depending on `mode`, columns are:
+    input : x_seq  (K, D)
+    target: y_next (D,)
+    """
 
-      mode="sin":  x1, x2, x3 where x_i = A_i * sin(omega_i * t * dt + phi_i) + noise
-      mode="cos":  x1, x2, x3 where x_i = A_i * cos(omega_i * t * dt + phi_i) + noise
-      mode="both": x1_sin, x1_cos, x2_sin, x2_cos, x3_sin, x3_cos
-                  where sin/cos share the same (A_i, omega_i, phi_i)
+    def __init__(self, states: np.ndarray, window_size: int, stride: int = 1):
+        if states.ndim != 2:
+            raise ValueError("states must be (T, D)")
+        if window_size <= 0:
+            raise ValueError("window_size must be > 0")
 
-    After generation, the dataset is split in time order into train/val/test.
+        self.states = states.astype(np.float32, copy=False)
+        self.window_size = window_size
+        self.stride = stride
 
-    If autosave=True, saves:
-      - full dataset CSV
-      - train/val/test CSVs
-      - meta JSON (includes all parameters & column names)
+        T = states.shape[0]
+        self.indices = np.arange(
+            0, T - window_size - 1, stride, dtype=np.int64
+        )
 
-    Defaults are chosen to be sensible and aligned with the professor's example:
-      - 3 inputs
-      - different frequencies and phase shifts
-      - sine/cosine generation (mode selectable)
+        if len(self.indices) == 0:
+            raise ValueError("Time series too short for given window_size")
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, idx: int):
+        i = int(self.indices[idx])
+        x_seq = self.states[i : i + self.window_size]
+        y_next = self.states[i + self.window_size]
+        return (
+            torch.from_numpy(x_seq),
+            torch.from_numpy(y_next),
+        )
+
+
+# ============================================================
+# 4. Time-series split (no leakage)
+# ============================================================
+
+def split_contiguous(
+    states: np.ndarray,
+    train_ratio: float,
+    val_ratio: float,
+    test_ratio: float,
+):
+    if not np.isclose(train_ratio + val_ratio + test_ratio, 1.0):
+        raise ValueError("Split ratios must sum to 1")
+
+    T = states.shape[0]
+    t_train = int(T * train_ratio)
+    t_val = int(T * val_ratio)
+
+    train = states[:t_train]
+    val = states[t_train : t_train + t_val]
+    test = states[t_train + t_val :]
+
+    return train, val, test
+
+
+def build_datasets(
+    train_states: np.ndarray,
+    val_states: np.ndarray,
+    test_states: np.ndarray,
+    window_size: int,
+    stride: int,
+    standardize: bool,
+    scaler_save_path: str | None = "model_components/standardizer.json"
+):
+    scaler = None
+    if standardize:
+        scaler = Standardizer().fit(train_states)
+
+        if scaler_save_path is not None:
+            scaler.save(scaler_save_path)
+            logger.info(f"[INFO] Standardizer saved to {scaler_save_path}")
+
+        train_states = scaler.transform(train_states)
+        val_states = scaler.transform(val_states)
+        test_states = scaler.transform(test_states)
+
+    return (
+        NextStateWindowDataset(train_states, window_size, stride),
+        NextStateWindowDataset(val_states, window_size, stride),
+        NextStateWindowDataset(test_states, window_size, stride),
+        scaler,
+    )
+
+
+# ============================================================
+# 5. Trigonometric data builder
+# ============================================================
+
+class TrigonometricDataBuilder:
+    """
+    Generate synthetic continuous time-series using sin/cos.
     """
 
     def __init__(
         self,
-        T: int = 5000,
-        dt: float = 1.0,
-        mode: TrigMode = "both",
-        omegas: Optional[Sequence[float]] = None,  # rad/step, len=3
-        phis: Optional[Sequence[float]] = None,    # rad, len=3
-        amps: Optional[Sequence[float]] = None,    # len=3
-        noise_std: float = 0.02,
-        seed: int = 42,
-        # split ratios (time-ordered)
-        split_train: float = 0.7,
-        split_val: float = 0.15,
-        # split_test is implied = 1 - train - val
-        autosave: bool = False,
-        save_dir: Optional[str] = None,
-        basename: str = "trig_3input",
+        num_steps: int,
+        mode: str = "both",      # sin | cos | both
+        dt: float = 0.01,
+        window_size: int = 32,
+        stride: int = 1,
+        noise_std: float = 0.0,
+        split: Tuple[float, float, float] = (0.7, 0.15, 0.15),
+        seed: int = 0,
+        standardize: bool = True,
     ):
-        # ---- validate ----
-        if T < 10:
-            raise ValueError("T must be >= 10")
-        if dt <= 0:
-            raise ValueError("dt must be > 0")
-        if split_train <= 0 or split_train >= 1:
-            raise ValueError("split_train must be in (0,1)")
-        if split_val < 0 or split_val >= 1:
-            raise ValueError("split_val must be in [0,1)")
-        if split_train + split_val >= 1:
-            raise ValueError("split_train + split_val must be < 1")
-
-        self.T = int(T)
-        self.dt = float(dt)
+        self.num_steps = num_steps
         self.mode = mode
-        self.noise_std = float(noise_std)
-        self.seed = int(seed)
-        self.split_train = float(split_train)
-        self.split_val = float(split_val)
-        self.split_test = float(1.0 - split_train - split_val)
+        self.dt = dt
+        self.window_size = window_size
+        self.stride = stride
+        self.noise_std = noise_std
+        self.split = split
+        self.seed = seed
+        self.standardize = standardize
 
-        self.autosave = bool(autosave)
-        self.save_dir = save_dir if save_dir is not None else os.getcwd()
-        self.basename = basename
+        if mode not in {"sin", "cos", "both"}:
+            raise ValueError("mode must be sin / cos / both")
 
-        self.rng = np.random.RandomState(self.seed)
+    def build(self) -> DatasetSplits:
+        rng = np.random.default_rng(self.seed)
+        t = np.arange(self.num_steps) * self.dt
 
-        # Default omegas: choose different periods in steps to ensure distinct frequencies.
-        if omegas is None:
-            periods = np.array([50.0, 120.0, 300.0], dtype=np.float64)
-            omegas = 2.0 * math.pi / periods
-        if phis is None:
-            phis = self.rng.uniform(0, 2 * math.pi, size=3)
-        if amps is None:
-            amps = np.ones(3, dtype=np.float64)
+        base = []
+        for f in (0.7, 1.3, 2.1):
+            if self.mode in {"sin", "both"}:
+                base.append(np.sin(2 * np.pi * f * t))
+            if self.mode in {"cos", "both"}:
+                base.append(np.cos(2 * np.pi * f * t))
 
-        self.omegas = np.asarray(omegas, dtype=np.float64)
-        self.phis = np.asarray(phis, dtype=np.float64)
-        self.amps = np.asarray(amps, dtype=np.float64)
+        states = np.stack(base, axis=1).astype(np.float32)
 
-        if self.omegas.shape != (3,) or self.phis.shape != (3,) or self.amps.shape != (3,):
-            raise ValueError("omegas/phis/amps must all be length-3 sequences")
+        if self.noise_std > 0:
+            states += rng.normal(0, self.noise_std, states.shape)
 
-    def _signal(self, omega: float, phi: float, amp: float, t: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Returns (sin_wave, cos_wave) WITHOUT noise for a single input dimension.
-        """
-        phase = omega * t * self.dt + phi
-        sin_wave = amp * np.sin(phase)
-        cos_wave = amp * np.cos(phase)
-        return sin_wave, cos_wave
-
-    def build(self) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Dict]:
-        """
-        Generate full dataset + split into (train, val, test) DataFrames.
-        Returns: (train_df, val_df, test_df, meta_dict)
-        """
-        t = np.arange(self.T, dtype=np.float64)  # integer time steps
-
-        cols = {}
-        for i in range(3):
-            sin_wave, cos_wave = self._signal(self.omegas[i], self.phis[i], self.amps[i], t)
-
-            if self.mode == "sin":
-                x = sin_wave
-                if self.noise_std > 0:
-                    x = x + self.rng.normal(0.0, self.noise_std, size=self.T)
-                cols[f"x{i+1}"] = x.astype(np.float32)
-
-            elif self.mode == "cos":
-                x = cos_wave
-                if self.noise_std > 0:
-                    x = x + self.rng.normal(0.0, self.noise_std, size=self.T)
-                cols[f"x{i+1}"] = x.astype(np.float32)
-
-            elif self.mode == "both":
-                xs = sin_wave
-                xc = cos_wave
-                if self.noise_std > 0:
-                    xs = xs + self.rng.normal(0.0, self.noise_std, size=self.T)
-                    xc = xc + self.rng.normal(0.0, self.noise_std, size=self.T)
-                cols[f"x{i+1}_sin"] = xs.astype(np.float32)
-                cols[f"x{i+1}_cos"] = xc.astype(np.float32)
-            else:
-                raise ValueError("mode must be one of: 'sin', 'cos', 'both'")
-
-        df = pd.DataFrame(cols)
-        df.insert(0, "t", np.arange(self.T, dtype=int))
-
-        # time-ordered split
-        n = len(df)
-        n_train = int(n * self.split_train)
-        n_val = int(n * self.split_val)
-
-        train_df = df.iloc[:n_train].reset_index(drop=True)
-        val_df = df.iloc[n_train:n_train + n_val].reset_index(drop=True)
-        test_df = df.iloc[n_train + n_val:].reset_index(drop=True)
-
-        meta = TrigDatasetMeta(
-            T=self.T,
-            dt=self.dt,
-            n_inputs=3,
-            mode=self.mode,
-            omegas_rad_per_step=[float(x) for x in self.omegas],
-            phis_rad=[float(x) for x in self.phis],
-            amps=[float(x) for x in self.amps],
-            noise_std=self.noise_std,
-            seed=self.seed,
-            split_train=self.split_train,
-            split_val=self.split_val,
-            split_test=self.split_test,
-            columns=list(df.columns),
+        raw = TimeSeriesData(
+            states=states,
+            meta={
+                "source": "trigonometric",
+                "mode": self.mode,
+                "dt": self.dt,
+                "split": list(self.split),
+                "standardize": self.standardize,
+                "window_size": self.window_size,
+                "stride": self.stride,
+                "noise_std": self.noise_std,
+                "seed": self.seed,
+            },
         )
-        meta_dict = asdict(meta)
 
-        if self.autosave:
-            self._save_all(df, train_df, val_df, test_df, meta_dict)
+        train_s, val_s, test_s = split_contiguous(
+            states, *self.split
+        )
 
-        return train_df, val_df, test_df, meta_dict
+        train_ds, val_ds, test_ds, scaler = build_datasets(
+            train_s,
+            val_s,
+            test_s,
+            self.window_size,
+            self.stride,
+            self.standardize,
+        )
 
-    def _save_all(
+        if scaler is not None:
+            raw.meta["train_mean"] = scaler.mean_.tolist()
+            raw.meta["train_std"] = scaler.std_.tolist()
+
+        return DatasetSplits(raw, train_ds, val_ds, test_ds)
+
+
+# ============================================================
+# 6. Simulator data builder
+# ============================================================
+
+class SimulatorDataBuilder:
+    """
+    Build dataset by running the NetworkSlicing simulator with a built-in policy.
+
+    Current policy:
+      - "random": Dirichlet random bandwidth allocation (sum = 20 MHz)
+
+    Output:
+      - raw.states: (T, D) continuous physical state sequence
+      - train/val/test: windowed datasets (optionally standardized)
+    """
+
+    def __init__(
         self,
-        full_df: pd.DataFrame,
-        train_df: pd.DataFrame,
-        val_df: pd.DataFrame,
-        test_df: pd.DataFrame,
-        meta: Dict,
-    ) -> None:
-        os.makedirs(self.save_dir, exist_ok=True)
+        num_steps: int,
+        window_size: int = 32,
+        stride: int = 1,
+        split: Tuple[float, float, float] = (0.7, 0.15, 0.15),
+        seed: int = 0,
+        standardize: bool = True,
+        policy: str = "random",
+        meta: Optional[Dict[str, Any]] = None,
+    ):
+        self.num_steps = int(num_steps)
+        self.window_size = int(window_size)
+        self.stride = int(stride)
+        self.split = split
+        self.seed = int(seed)
+        self.standardize = bool(standardize)
+        self.policy = policy
+        self.meta = meta or {}
 
-        full_path = os.path.join(self.save_dir, f"{self.basename}.csv")
-        train_path = os.path.join(self.save_dir, f"{self.basename}.train.csv")
-        val_path = os.path.join(self.save_dir, f"{self.basename}.val.csv")
-        test_path = os.path.join(self.save_dir, f"{self.basename}.test.csv")
-        meta_path = os.path.join(self.save_dir, f"{self.basename}.meta.json")
+        if policy not in {"random"}:
+            raise ValueError(f"Unsupported policy: {policy}")
 
-        full_df.to_csv(full_path, index=False)
-        train_df.to_csv(train_path, index=False)
-        val_df.to_csv(val_path, index=False)
-        test_df.to_csv(test_path, index=False)
+    # -----------------------------
+    # Internal: run simulator
+    # -----------------------------
+    def _run_simulator(self) -> np.ndarray:
+        rng = np.random.default_rng(self.seed)
+        env = NetworkSlicingEnv(seed=self.seed)
 
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
+        states = []
 
-        # also store the paths in meta for convenience (not required, but handy)
-        meta["saved_files"] = {
-            "full": full_path,
-            "train": train_path,
-            "val": val_path,
-            "test": test_path,
-            "meta": meta_path,
-        }
+        for t in range(self.num_steps):
+            if self.policy == "random":
+                # Dirichlet -> sum = 20 MHz
+                action = rng.dirichlet([1.0, 1.0, 1.0]) * 20.0
+            else:
+                raise RuntimeError("Unreachable")
 
-    # Optional convenience method if you want just the full DF without splitting
-    def build_full(self) -> Tuple[pd.DataFrame, Dict]:
-        train_df, val_df, test_df, meta = self.build()
-        # Reconstruct full by concatenation of splits (time-ordered)
-        full_df = pd.concat([train_df, val_df, test_df], axis=0, ignore_index=True)
-        return full_df, meta
+            state, reward, done, info = env.step(action)
+
+            # Ensure (D,)
+            state_arr = np.asarray(state, dtype=np.float32).reshape(-1)
+            states.append(state_arr)
+
+            # Optional: handle episodic envs
+            if done and hasattr(env, "reset"):
+                reset_out = env.reset()
+                # reset state is usually ignored to keep continuity
+
+        return np.stack(states, axis=0)  # (T, D)
+
+    # -----------------------------
+    # Public: build datasets
+    # -----------------------------
+    def build(self) -> DatasetSplits:
+        states = self._run_simulator()
+
+        if states.ndim != 2:
+            raise ValueError("Simulator must produce (T, D) state array")
+
+        raw = TimeSeriesData(
+            states=states,
+            meta={
+                "source": "network_slicing_simulator",
+                "policy": self.policy,
+                "num_steps": self.num_steps,
+                "split": list(self.split),
+                "standardize": self.standardize,
+                "window_size": self.window_size,
+                "stride": self.stride,
+                "seed": self.seed,
+                **self.meta,
+            },
+        )
+
+        # contiguous split in physical space
+        train_s, val_s, test_s = split_contiguous(
+            raw.states, *self.split
+        )
+
+        # windowed datasets (+ optional standardization)
+        train_ds, val_ds, test_ds, scaler = build_datasets(
+            train_s,
+            val_s,
+            test_s,
+            self.window_size,
+            self.stride,
+            self.standardize,
+        )
+
+        # record standardization info for reproducibility
+        if scaler is not None:
+            raw.meta["train_mean"] = scaler.mean_.tolist()
+            raw.meta["train_std"] = scaler.std_.tolist()
+
+        return DatasetSplits(raw, train_ds, val_ds, test_ds)

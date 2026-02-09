@@ -75,17 +75,30 @@ class Config:
     # ============================================
     
     # Rate requirements (bits per second)
+    # RATE_SLA = {
+    #    'VoLTE': 51e3,
+    #    'Video': 100e6,
+    #    'URLLC': 10e6
+    # }
+
     RATE_SLA = {
-       'VoLTE': 10e3,
-       'Video': 100e3,
-       'URLLC': 200e3
+        'VoLTE': 0.5e6,
+        'Video': 0.5e6,
+        'URLLC': 0.5e6
     }
     
     # Latency requirements (in slots)
+    # LATENCY_SLA = {
+    #     'VoLTE': 20,   # 10 ms = 20 slots
+    #     'Video': 20,   # 10 ms = 20 slots
+    #     'URLLC': 2     # 1 ms = 2 slots
+    # }
+
+
     LATENCY_SLA = {
-        'VoLTE': 20,   # 10 ms = 20 slots
-        'Video': 20,   # 10 ms = 20 slots
-        'URLLC': 2     # 1 ms = 2 slots
+        'VoLTE': 50,
+        'Video': 50,
+        'URLLC': 10
     }
     
     # ============================================

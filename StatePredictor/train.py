@@ -1,791 +1,288 @@
+# trainer_min.py
 from __future__ import annotations
 
-import os
 import json
-import time
-import math
-import random
 from dataclasses import dataclass, asdict
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional, Any
 
 import numpy as np
-
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
-from torch.utils.tensorboard import SummaryWriter
+from torch.utils.data import DataLoader
+from torchmetrics.regression import RelativeSquaredError
 
-# ---- Matplotlib (requested: TkAgg) ----
-import matplotlib
-try:
-    matplotlib.use("TkAgg")
-except Exception as e:
-    # headless env fallback
-    print(f"[WARN] Failed to use TkAgg ({e}). Falling back to Agg.")
-    matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+# -----------------------------
+# 1) Utils: metrics
+# -----------------------------
 
-from model import LSTMStatePredictor
-from data_builder import TrigonometricThreeInputDatasetBuilder
+def mse_per_dim(y_pred: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
+    """
+    Per-dimension Mean Squared Error
+    Returns: (D,)
+    """
+    return ((y_pred - y_true) ** 2).mean(dim=0)
 
 
-# =========================================================
-# Config
-# =========================================================
+def mae_per_dim(y_pred: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
+    """
+    Per-dimension Mean Absolute Error
+    Returns: (D,)
+    """
+    return (y_pred - y_true).abs().mean(dim=0)
+
+
+def r2_per_dim(
+    y_pred: torch.Tensor,
+    y_true: torch.Tensor,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """
+    Per-dimension R^2 score.
+
+    R^2 = 1 - SS_res / SS_tot
+
+    Returns: (D,)
+    """
+    # residual sum of squares
+    ss_res = ((y_true - y_pred) ** 2).sum(dim=0)
+
+    # total sum of squares
+    mean_true = y_true.mean(dim=0, keepdim=True)
+    ss_tot = ((y_true - mean_true) ** 2).sum(dim=0)
+
+    return 1.0 - ss_res / (ss_tot + eps)
+
+
+def metric_per_dim(
+    y_pred: torch.Tensor,
+    y_true: torch.Tensor,
+    metric: str = "mse",
+) -> torch.Tensor:
+    """
+    Unified per-dimension metric selector.
+
+    metric:
+      - "mse"
+      - "mae"
+      - "r2"
+    """
+    metric = metric.lower()
+
+    if metric == "mse":
+        return mse_per_dim(y_pred, y_true)
+    elif metric == "mae":
+        return mae_per_dim(y_pred, y_true)
+    elif metric in {"r2", "r_squared", "r2_score"}:
+        return r2_per_dim(y_pred, y_true)
+    else:
+        raise ValueError(f"Unknown metric: {metric}")
+
+
+def to_list(x: torch.Tensor) -> List[float]:
+    return x.detach().cpu().float().tolist()
+
+
+# -----------------------------
+# 2) Records
+# -----------------------------
 
 @dataclass
-class TrainConfig:
-    # data
-    T: int = 5000
-    dt: float = 1.0
-    mode: str = "sin"         # "sin" | "cos" | "both"
-    noise_std: float = 0.02
-    seed: int = 42
-    split_train: float = 0.7
-    split_val: float = 0.15
+class SplitEpochRecord:
+    split: str                 # train/val/test
+    epoch: int
+    loss_mse: float            # overall MSE (scalar)
+    mse_per_dim: List[float]   # (D,)
+    mae_per_dim: List[float]   # (D,)
 
-    seq_len: int = 20
-    standardize: bool = True
+    # true/pred summary (means across all samples)
+    true_mean: List[float]     # (D,)
+    pred_mean: List[float]     # (D,)
 
-    # training
-    batch_size: int = 128
-    eval_batch_size: int = 256
-    num_workers: int = 0
-    pin_memory: bool = True
-
-    epochs: int = 50
-    lr: float = 1e-3
-    weight_decay: float = 0.0
-    grad_clip: float = 1.0
-
-    # model
-    hidden_dim: int = 64
-    num_layers: int = 1
-    dropout: float = 0.0
-
-    # bookkeeping
-    run_name: str = "lstm_trig"
-    out_dir: str = "runs"
-    save_best_only: bool = True
-
-    # free rollout
-    rollout_horizon: int = 200      # how many steps to roll
-    rollout_start_index: int = 0    # start position inside test split (after standardization)
-    rollout_plot_dims: int = 3      # plot first N dims
+    # A small sample of true/pred pairs for debugging (first N items)
+    sample_true: List[List[float]]  # (N, D)
+    sample_pred: List[List[float]]  # (N, D)
 
 
-# =========================================================
-# Utils
-# =========================================================
-
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)  # safe even if no cuda
-    torch.backends.cudnn.deterministic = False
-    torch.backends.cudnn.benchmark = True
-
-
-def get_device() -> torch.device:
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-def ensure_dir(path: str) -> None:
-    os.makedirs(path, exist_ok=True)
-
-
-def infer_feature_columns(meta: Dict) -> List[str]:
-    cols = list(meta.get("columns", []))
-    # Drop time column if present
-    cols = [c for c in cols if c != "t"]
-    if not cols:
-        raise ValueError("No feature columns inferred from meta['columns'].")
-    return cols
-
-
-class Standardizer:
-    """
-    Standardize x features using mean/std computed on train split.
-    """
-    def __init__(self, mean: np.ndarray, std: np.ndarray, eps: float = 1e-8):
-        self.mean = mean.astype(np.float32)
-        self.std = std.astype(np.float32)
-        self.eps = float(eps)
-
-    @classmethod
-    def fit(cls, x: np.ndarray) -> "Standardizer":
-        # x: (N, D)
-        mean = x.mean(axis=0)
-        std = x.std(axis=0)
-        std = np.where(std < 1e-8, 1.0, std)  # avoid degenerate dims
-        return cls(mean=mean, std=std)
-
-    def transform(self, x: np.ndarray) -> np.ndarray:
-        return (x - self.mean) / (self.std + self.eps)
-
-    def inverse_transform(self, x: np.ndarray) -> np.ndarray:
-        return x * (self.std + self.eps) + self.mean
-
-    def state_dict(self) -> Dict:
-        return {"mean": self.mean, "std": self.std, "eps": self.eps}
-
-    @classmethod
-    def from_state_dict(cls, d: Dict) -> "Standardizer":
-        return cls(mean=np.asarray(d["mean"]), std=np.asarray(d["std"]), eps=float(d.get("eps", 1e-8)))
-
-
-class NextStateWindowDataset(Dataset):
-    """
-    Turn a continuous time-series into (window -> next) samples.
-
-    Given series X of shape (T, D), and seq_len K:
-      x_seq = X[t : t+K]        -> (K, D)
-      y_next = X[t+K]           -> (D,)
-    t ranges from 0 .. (T-K-1)
-    """
-    def __init__(self, series: np.ndarray, seq_len: int):
-        if series.ndim != 2:
-            raise ValueError(f"series must be (T,D), got {series.shape}")
-        if seq_len <= 0:
-            raise ValueError("seq_len must be > 0")
-        if len(series) <= seq_len:
-            raise ValueError(f"series length {len(series)} must be > seq_len {seq_len}")
-
-        self.series = series.astype(np.float32)
-        self.seq_len = int(seq_len)
-
-    def __len__(self) -> int:
-        return len(self.series) - self.seq_len
-
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        # x_seq: (K, D)
-        x_seq = self.series[idx: idx + self.seq_len]
-        y_next = self.series[idx + self.seq_len]
-        return torch.from_numpy(x_seq), torch.from_numpy(y_next)
-
-
-def build_series_from_df(df, feature_cols: List[str]) -> np.ndarray:
-    arr = df[feature_cols].to_numpy(dtype=np.float32)
-    if arr.ndim != 2:
-        raise ValueError("feature array must be 2D")
-    return arr
-
-
-def build_datasets_from_splits(
-    train_df,
-    val_df,
-    test_df,
-    meta: Dict,
-    seq_len: int,
-    standardize: bool = True,
-) -> Tuple[NextStateWindowDataset, NextStateWindowDataset, NextStateWindowDataset, List[str], Optional[Standardizer]]:
-    feature_cols = infer_feature_columns(meta)
-    train_x = build_series_from_df(train_df, feature_cols)
-    val_x = build_series_from_df(val_df, feature_cols)
-    test_x = build_series_from_df(test_df, feature_cols)
-
-    stdz = None
-    if standardize:
-        stdz = Standardizer.fit(train_x)
-        train_x = stdz.transform(train_x)
-        val_x = stdz.transform(val_x)
-        test_x = stdz.transform(test_x)
-
-    train_ds = NextStateWindowDataset(train_x, seq_len=seq_len)
-    val_ds = NextStateWindowDataset(val_x, seq_len=seq_len)
-    test_ds = NextStateWindowDataset(test_x, seq_len=seq_len)
-    return train_ds, val_ds, test_ds, feature_cols, stdz
-
-
-# =========================================================
-# Train/Eval loops
-# =========================================================
+# -----------------------------
+# 3) One pass: train or eval
+# -----------------------------
 
 @torch.no_grad()
-def eval_epoch(
+def _collect_predictions(
     model: nn.Module,
     loader: DataLoader,
     device: torch.device,
-    loss_fn: nn.Module,
-) -> float:
-    model.eval()
-    total_loss = 0.0
-    total_n = 0
-
-    for x_seq, y_next in loader:
-        x_seq = x_seq.to(device)
-        y_next = y_next.to(device)
-
-        y_pred = model(x_seq)
-        loss = loss_fn(y_pred, y_next)
-
-        bs = x_seq.size(0)
-        total_loss += float(loss.item()) * bs
-        total_n += bs
-
-    return total_loss / max(1, total_n)
-
-
-def train_epoch(
-    model: nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-    loss_fn: nn.Module,
-    optimizer: torch.optim.Optimizer,
-    grad_clip: float = 0.0,
-) -> float:
-    model.train()
-    total_loss = 0.0
-    total_n = 0
-
-    for x_seq, y_next in loader:
-        x_seq = x_seq.to(device)
-        y_next = y_next.to(device)
-
-        optimizer.zero_grad(set_to_none=True)
-        y_pred = model(x_seq)
-        loss = loss_fn(y_pred, y_next)
-        loss.backward()
-
-        if grad_clip and grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
-
-        optimizer.step()
-
-        bs = x_seq.size(0)
-        total_loss += float(loss.item()) * bs
-        total_n += bs
-
-    return total_loss / max(1, total_n)
-
-
-# =========================================================
-# Prediction collection & plotting
-# =========================================================
-
-@torch.no_grad()
-def collect_true_pred(
-    model: nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-    max_batches: Optional[int] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
+    max_samples_for_pairs: int = 32,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """
-    Collect y_true and y_pred across loader. Returns arrays:
-      y_true: (N, D)
-      y_pred: (N, D)
-    """
-    model.eval()
-    ys_true = []
-    ys_pred = []
-
-    for bi, (x_seq, y_next) in enumerate(loader):
-        x_seq = x_seq.to(device)
-        y_next = y_next.to(device)
-
-        y_pred = model(x_seq)
-
-        ys_true.append(y_next.detach().cpu().numpy())
-        ys_pred.append(y_pred.detach().cpu().numpy())
-
-        if max_batches is not None and (bi + 1) >= max_batches:
-            break
-
-    y_true = np.concatenate(ys_true, axis=0) if ys_true else np.zeros((0, 0), dtype=np.float32)
-    y_pred = np.concatenate(ys_pred, axis=0) if ys_pred else np.zeros((0, 0), dtype=np.float32)
-    return y_true, y_pred
-
-
-def plot_true_vs_pred_curves(
-    y_true: np.ndarray,
-    y_pred: np.ndarray,
-    title: str,
-    out_path: Optional[str] = None,
-    dims: int = 3,
-    max_points: int = 2000,
-) -> plt.Figure:
-    """
-    Plot time-indexed curves for a few dimensions: true vs pred.
-    """
-    if y_true.ndim != 2 or y_pred.ndim != 2:
-        raise ValueError("y_true/y_pred must be 2D arrays (N,D).")
-
-    n = min(len(y_true), len(y_pred), max_points)
-    d = min(y_true.shape[1], y_pred.shape[1], max(1, dims))
-
-    fig = plt.figure(figsize=(10, 3.2 * d))
-    for i in range(d):
-        ax = fig.add_subplot(d, 1, i + 1)
-        ax.plot(y_true[:n, i], label="true", linewidth=2)
-        ax.plot(y_pred[:n, i], label="pred", linestyle="--")
-        ax.set_title(f"{title} | dim {i}")
-        ax.set_xlabel("sample index")
-        ax.set_ylabel("value")
-        ax.legend(loc="best")
-
-    fig.tight_layout()
-    if out_path is not None:
-        fig.savefig(out_path, dpi=160)
-    return fig
-
-
-# =========================================================
-# Free rollout
-# =========================================================
-
-@torch.no_grad()
-def free_rollout(
-    model: nn.Module,
-    series: np.ndarray,
-    seq_len: int,
-    start_index: int,
-    horizon: int,
-    device: torch.device,
-) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
-    """
-    Closed-loop rollout:
-      - start from a real window series[start_index : start_index+seq_len]
-      - predict next state
-      - append prediction, slide window (use prediction as next input)
-      - compare against ground-truth series
-
-    Inputs:
-      series: standardized feature series (T,D)
+    Collect all preds/targets across loader (for metrics + means).
     Returns:
-      y_true: (H, D) ground truth for steps [start_index+seq_len ... start_index+seq_len+H-1]
-      y_pred: (H, D) predictions
-      mse: scalar mse over rollout
-      mse_per_step: (H,) mse per step
+      y_pred_all: (N, D)
+      y_true_all: (N, D)
     """
-    if series.ndim != 2:
-        raise ValueError("series must be (T,D)")
-    T = len(series)
-    D = series.shape[1]
-    if start_index < 0:
-        start_index = 0
-
-    max_h = T - (start_index + seq_len)
-    if max_h <= 0:
-        raise ValueError("Not enough data for rollout: adjust start_index/seq_len.")
-    H = min(int(horizon), int(max_h))
-
-    window = series[start_index:start_index + seq_len].copy()  # (K,D)
+    model.eval()
     preds = []
     trues = []
+    for x_seq, y_true in loader:
+        x_seq = x_seq.to(device)
+        y_true = y_true.to(device)
+        y_pred = model(x_seq)
 
-    for k in range(H):
-        x_seq = torch.from_numpy(window[None, :, :]).to(device)  # (1,K,D)
-        y_hat = model(x_seq).detach().cpu().numpy().reshape(D)
-        y_true = series[start_index + seq_len + k]  # (D,)
-
-        preds.append(y_hat)
+        preds.append(y_pred)
         trues.append(y_true)
 
-        # slide: drop first, append predicted
-        window = np.concatenate([window[1:], y_hat[None, :]], axis=0)
+    y_pred_all = torch.cat(preds, dim=0)
+    y_true_all = torch.cat(trues, dim=0)
 
-    y_pred = np.stack(preds, axis=0).astype(np.float32)
-    y_true = np.stack(trues, axis=0).astype(np.float32)
-
-    mse_per_step = ((y_pred - y_true) ** 2).mean(axis=1)
-    mse = float(mse_per_step.mean())
-    return y_true, y_pred, mse, mse_per_step
+    return y_pred_all, y_true_all
 
 
-def plot_rollout(
-    y_true: np.ndarray,
-    y_pred: np.ndarray,
-    mse_per_step: np.ndarray,
-    title: str,
-    out_path: Optional[str] = None,
-    dims: int = 3,
-    max_points: int = 2000,
-) -> plt.Figure:
-    H = min(len(y_true), max_points)
-    d = min(y_true.shape[1], max(1, dims))
-
-    fig = plt.figure(figsize=(10, 3.2 * (d + 1)))
-
-    # dims
-    for i in range(d):
-        ax = fig.add_subplot(d + 1, 1, i + 1)
-        ax.plot(y_true[:H, i], label="true", linewidth=2)
-        ax.plot(y_pred[:H, i], label="pred", linestyle="--")
-        ax.set_title(f"{title} | dim {i}")
-        ax.set_xlabel("rollout step")
-        ax.set_ylabel("value")
-        ax.legend(loc="best")
-
-    # mse curve
-    ax = fig.add_subplot(d + 1, 1, d + 1)
-    ax.plot(mse_per_step[:H], linewidth=2)
-    ax.set_title(f"{title} | MSE per step")
-    ax.set_xlabel("rollout step")
-    ax.set_ylabel("mse")
-
-    fig.tight_layout()
-    if out_path is not None:
-        fig.savefig(out_path, dpi=160)
-    return fig
-
-
-# =========================================================
-# Checkpointing
-# =========================================================
-
-def save_checkpoint(
-    path: str,
+def run_one_epoch(
     model: nn.Module,
-    optimizer: torch.optim.Optimizer,
-    cfg: TrainConfig,
-    meta: Dict,
-    feature_cols: List[str],
-    stdz: Optional[Standardizer],
+    loader: DataLoader,
+    optimizer: Optional[torch.optim.Optimizer],
+    device: torch.device,
+    loss_fn: nn.Module,
+) -> float:
+    """
+    If optimizer is provided -> train mode, else eval-only pass.
+    Returns mean loss over batches.
+    """
+    is_train = optimizer is not None
+    model.train(is_train)
+
+    total_loss = 0.0
+    n_batches = 0
+
+    for x_seq, y_true in loader:
+        x_seq = x_seq.to(device)
+        y_true = y_true.to(device)
+
+        if is_train:
+            optimizer.zero_grad(set_to_none=True)
+
+        y_pred = model(x_seq)
+        loss = loss_fn(y_pred, y_true)
+
+        if is_train:
+            loss.backward()
+            optimizer.step()
+
+        total_loss += float(loss.detach().cpu().item())
+        n_batches += 1
+
+    return total_loss / max(n_batches, 1)
+
+
+def evaluate_and_record(
+    model: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    split: str,
     epoch: int,
-    best_val: float,
-) -> None:
-    ckpt = {
-        "model_state": model.state_dict(),
-        "optimizer_state": optimizer.state_dict(),
-        "cfg": asdict(cfg),
-        "meta": meta,
-        "feature_cols": feature_cols,
-        "standardizer": None if stdz is None else stdz.state_dict(),
-        "epoch": epoch,
-        "best_val": best_val,
-    }
-    torch.save(ckpt, path)
+    loss_fn: nn.Module,
+    max_pairs: int = 32,
+) -> SplitEpochRecord:
+    """
+    Compute:
+      - overall mse
+      - mse/mae per dim
+      - true/pred mean vectors
+      - a small sample of true/pred pairs
+    """
+    y_pred_all, y_true_all = _collect_predictions(model, loader, device)
 
+    loss_mse = float(loss_fn(y_pred_all, y_true_all).detach().cpu().item())
+    mse_d = mse_per_dim(y_pred_all, y_true_all)
+    mae_d = mae_per_dim(y_pred_all, y_true_all)
 
-# =========================================================
-# Main
-# =========================================================
+    true_mean = y_true_all.mean(dim=0)
+    pred_mean = y_pred_all.mean(dim=0)
 
-def main(cfg: TrainConfig) -> None:
-    set_seed(cfg.seed)
-    device = get_device()
-    print("Device:", device)
+    n = min(max_pairs, y_true_all.shape[0])
+    sample_true = y_true_all[:n].detach().cpu().float().tolist()
+    sample_pred = y_pred_all[:n].detach().cpu().float().tolist()
 
-    # ---- output layout ----
-    run_id = time.strftime("%Y%m%d_%H%M%S")
-    run_dir = os.path.join(cfg.out_dir, f"{cfg.run_name}_{run_id}")
-    ckpt_dir = os.path.join(run_dir, "checkpoints")
-    fig_dir = os.path.join(run_dir, "figures")
-    ensure_dir(run_dir)
-    ensure_dir(ckpt_dir)
-    ensure_dir(fig_dir)
-
-    # save cfg
-    with open(os.path.join(run_dir, "config.json"), "w", encoding="utf-8") as f:
-        json.dump(asdict(cfg), f, indent=2)
-
-    writer = SummaryWriter(log_dir=run_dir)
-
-    # =========================
-    # 1) Build raw data + split
-    # =========================
-    builder = TrigonometricThreeInputDatasetBuilder(
-        T=cfg.T,
-        dt=cfg.dt,
-        mode=cfg.mode,            # type: ignore
-        noise_std=cfg.noise_std,
-        seed=cfg.seed,
-        split_train=cfg.split_train,
-        split_val=cfg.split_val,
-        autosave=False,
-        save_dir=None,
-        basename="trig_3input",
-    )
-    train_df, val_df, test_df, meta = builder.build()
-
-    feature_cols = infer_feature_columns(meta)
-    input_dim = len(feature_cols)
-
-    print("Mode:", cfg.mode)
-    print("Feature cols:", feature_cols)
-    print("Input dim:", input_dim)
-    print("Split sizes:", len(train_df), len(val_df), len(test_df))
-
-    # =========================
-    # 2) Window datasets + std
-    # =========================
-    train_ds, val_ds, test_ds, _, stdz = build_datasets_from_splits(
-        train_df=train_df,
-        val_df=val_df,
-        test_df=test_df,
-        meta=meta,
-        seq_len=cfg.seq_len,
-        standardize=cfg.standardize,
+    return SplitEpochRecord(
+        split=split,
+        epoch=epoch,
+        loss_mse=loss_mse,
+        mse_per_dim=to_list(mse_d),
+        mae_per_dim=to_list(mae_d),
+        true_mean=to_list(true_mean),
+        pred_mean=to_list(pred_mean),
+        sample_true=sample_true,
+        sample_pred=sample_pred,
     )
 
-    train_dl = DataLoader(
-        train_ds,
-        batch_size=cfg.batch_size,
-        shuffle=True,
-        drop_last=True,
-        num_workers=cfg.num_workers,
-        pin_memory=cfg.pin_memory and device.type == "cuda",
-    )
-    val_dl = DataLoader(
-        val_ds,
-        batch_size=cfg.eval_batch_size,
-        shuffle=False,
-        num_workers=cfg.num_workers,
-        pin_memory=cfg.pin_memory and device.type == "cuda",
-    )
-    test_dl = DataLoader(
-        test_ds,
-        batch_size=cfg.eval_batch_size,
-        shuffle=False,
-        num_workers=cfg.num_workers,
-        pin_memory=cfg.pin_memory and device.type == "cuda",
-    )
 
-    x_seq, y_next = next(iter(train_dl))
-    print("Batch shapes:", tuple(x_seq.shape), tuple(y_next.shape))  # (B,K,D), (B,D)
+# -----------------------------
+# 4) Main training loop
+# -----------------------------
 
-    # =========================
-    # 3) Model / opt
-    # =========================
-    model = LSTMStatePredictor(
-        input_dim=input_dim,
-        hidden_dim=cfg.hidden_dim,
-        num_layers=cfg.num_layers,
-        dropout=cfg.dropout,
-    ).to(device)
+def train_simple(
+    model: nn.Module,
+    train_ds,
+    val_ds,
+    test_ds,
+    *,
+    device: str = "cpu",
+    epochs: int = 20,
+    batch_size: int = 64,
+    lr: float = 1e-3,
+    num_workers: int = 0,
+    log_path: str = "train_log.jsonl",
+    max_pairs: int = 32,
+) -> List[SplitEpochRecord]:
+    """
+    Simple training pipeline:
+      - trains on train_ds
+      - records train/val/test metrics each epoch
+      - writes JSONL log (one record per split per epoch)
 
+    Returns list of records in memory too.
+    """
+    dev = torch.device(device)
+    model.to(dev)
+
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.MSELoss()
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=cfg.lr,
-        weight_decay=cfg.weight_decay,
-    )
 
-    # Optional: scheduler (kept simple; you can swap to CosineAnnealingLR etc.)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer,
-        mode="min",
-        factor=0.5,
-        patience=5,
-        min_lr=1e-6,
-        verbose=True,
-    )
+    records: List[SplitEpochRecord] = []
 
-    # =========================
-    # 4) Train loop
-    # =========================
-    best_val = float("inf")
-    best_path = os.path.join(ckpt_dir, "best.pt")
-    last_path = os.path.join(ckpt_dir, "last.pt")
+    # overwrite log
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write("")
 
-    for epoch in range(1, cfg.epochs + 1):
-        t0 = time.time()
+    for epoch in range(1, epochs + 1):
+        # 1) train update pass (loss only)
+        train_loss = run_one_epoch(model, train_loader, optimizer, dev, loss_fn)
 
-        train_mse = train_epoch(
-            model=model,
-            loader=train_dl,
-            device=device,
-            loss_fn=loss_fn,
-            optimizer=optimizer,
-            grad_clip=cfg.grad_clip,
-        )
-        val_mse = eval_epoch(model, val_dl, device, loss_fn)
-        test_mse = eval_epoch(model, test_dl, device, loss_fn)
+        # 2) detailed records for each split (true/pred + per-dim)
+        rec_train = evaluate_and_record(model, train_loader, dev, "train", epoch, loss_fn, max_pairs=max_pairs)
+        rec_val = evaluate_and_record(model, val_loader, dev, "val", epoch, loss_fn, max_pairs=max_pairs)
+        rec_test = evaluate_and_record(model, test_loader, dev, "test", epoch, loss_fn, max_pairs=max_pairs)
 
-        # scheduler step on val
-        scheduler.step(val_mse)
-
-        # log scalars
-        writer.add_scalar("mse/train", train_mse, epoch)
-        writer.add_scalar("mse/val", val_mse, epoch)
-        writer.add_scalar("mse/test", test_mse, epoch)
-        writer.add_scalar("lr", optimizer.param_groups[0]["lr"], epoch)
-
-        # checkpointing
-        improved = val_mse < best_val
-        if improved:
-            best_val = val_mse
-            save_checkpoint(
-                path=best_path,
-                model=model,
-                optimizer=optimizer,
-                cfg=cfg,
-                meta=meta,
-                feature_cols=feature_cols,
-                stdz=stdz,
-                epoch=epoch,
-                best_val=best_val,
-            )
-        if not cfg.save_best_only:
-            save_checkpoint(
-                path=last_path,
-                model=model,
-                optimizer=optimizer,
-                cfg=cfg,
-                meta=meta,
-                feature_cols=feature_cols,
-                stdz=stdz,
-                epoch=epoch,
-                best_val=best_val,
-            )
-
-        dt_sec = time.time() - t0
+        # (optional) keep the simple train pass loss too
+        # Overwrite rec_train.loss_mse? no, keep both if you want
+        # For now we keep rec_train.loss_mse (computed from full set).
+        # If you need batch-avg training loss: print train_loss.
         print(
-            f"Epoch {epoch:03d}/{cfg.epochs} | "
-            f"train {train_mse:.6f} | val {val_mse:.6f} | test {test_mse:.6f} | "
-            f"best_val {best_val:.6f} | {dt_sec:.2f}s"
+            f"Epoch {epoch:03d} | "
+            f"train_mse={rec_train.loss_mse:.6f} (batch_avg={train_loss:.6f}) | "
+            f"val_mse={rec_val.loss_mse:.6f} | "
+            f"test_mse={rec_test.loss_mse:.6f}"
         )
 
-    # Always save last as well for convenience
-    save_checkpoint(
-        path=last_path,
-        model=model,
-        optimizer=optimizer,
-        cfg=cfg,
-        meta=meta,
-        feature_cols=feature_cols,
-        stdz=stdz,
-        epoch=cfg.epochs,
-        best_val=best_val,
-    )
+        # 3) write JSONL
+        with open(log_path, "a", encoding="utf-8") as f:
+            for rec in (rec_train, rec_val, rec_test):
+                f.write(json.dumps(asdict(rec)) + "\n")
 
-    # =========================
-    # 5) Load best & final eval
-    # =========================
-    print("\nLoading best checkpoint for final analysis:", best_path)
-    ckpt = torch.load(best_path, map_location=device, weights_only=False)
-    model.load_state_dict(ckpt["model_state"])
-    model.eval()
+        records.extend([rec_train, rec_val, rec_test])
 
-    final_train_mse = eval_epoch(model, train_dl, device, loss_fn)
-    final_val_mse = eval_epoch(model, val_dl, device, loss_fn)
-    final_test_mse = eval_epoch(model, test_dl, device, loss_fn)
-    print(f"Final (best) MSE | train {final_train_mse:.6f} | val {final_val_mse:.6f} | test {final_test_mse:.6f}")
-
-    writer.add_hparams(
-        hparam_dict={
-            "seq_len": cfg.seq_len,
-            "hidden_dim": cfg.hidden_dim,
-            "num_layers": cfg.num_layers,
-            "dropout": cfg.dropout,
-            "lr": cfg.lr,
-            "weight_decay": cfg.weight_decay,
-            "noise_std": cfg.noise_std,
-            "mode": cfg.mode,
-        },
-        metric_dict={
-            "hparam/best_val_mse": best_val,
-            "hparam/final_test_mse": final_test_mse,
-        },
-    )
-
-    # =========================
-    # 6) Collect true/pred after training (no per-epoch plotting)
-    # =========================
-    # Collect limited batches to keep it reasonable; increase if you want.
-    ytr_train, ypr_train = collect_true_pred(model, train_dl, device, max_batches=20)
-    ytr_val, ypr_val = collect_true_pred(model, val_dl, device, max_batches=20)
-    ytr_test, ypr_test = collect_true_pred(model, test_dl, device, max_batches=40)
-
-    # Optionally inverse-transform to original scale for visualization
-    def maybe_inv(x: np.ndarray) -> np.ndarray:
-        if stdz is None:
-            return x
-        return stdz.inverse_transform(x)
-
-    ytr_train_u, ypr_train_u = maybe_inv(ytr_train), maybe_inv(ypr_train)
-    ytr_val_u, ypr_val_u = maybe_inv(ytr_val), maybe_inv(ypr_val)
-    ytr_test_u, ypr_test_u = maybe_inv(ytr_test), maybe_inv(ypr_test)
-
-    fig_train = plot_true_vs_pred_curves(
-        ytr_train_u, ypr_train_u,
-        title="Train true vs pred",
-        out_path=os.path.join(fig_dir, "true_pred_train.png"),
-        dims=min(cfg.rollout_plot_dims, input_dim),
-    )
-    fig_val = plot_true_vs_pred_curves(
-        ytr_val_u, ypr_val_u,
-        title="Val true vs pred",
-        out_path=os.path.join(fig_dir, "true_pred_val.png"),
-        dims=min(cfg.rollout_plot_dims, input_dim),
-    )
-    fig_test = plot_true_vs_pred_curves(
-        ytr_test_u, ypr_test_u,
-        title="Test true vs pred",
-        out_path=os.path.join(fig_dir, "true_pred_test.png"),
-        dims=min(cfg.rollout_plot_dims, input_dim),
-    )
-
-    writer.add_figure("true_pred/train", fig_train, global_step=cfg.epochs)
-    writer.add_figure("true_pred/val", fig_val, global_step=cfg.epochs)
-    writer.add_figure("true_pred/test", fig_test, global_step=cfg.epochs)
-
-    # =========================
-    # 7) Free rollout on test split (standardized series!)
-    # =========================
-    # Rebuild the standardized test series used by test_ds
-    # (test_ds.series is already standardized if cfg.standardize=True)
-    test_series_std = test_ds.series  # (T_test, D)
-
-    y_true_roll, y_pred_roll, rollout_mse, mse_per_step = free_rollout(
-        model=model,
-        series=test_series_std,
-        seq_len=cfg.seq_len,
-        start_index=cfg.rollout_start_index,
-        horizon=cfg.rollout_horizon,
-        device=device,
-    )
-    print(f'Free rollout MSE: {rollout_mse:.6f}')
-    # inverse for plotting
-    y_true_roll_u = maybe_inv(y_true_roll)
-    y_pred_roll_u = maybe_inv(y_pred_roll)
-
-    writer.add_scalar("rollout/mse", rollout_mse, cfg.epochs)
-    # You can also log mean MSE over first 50 steps, etc.
-    if len(mse_per_step) >= 50:
-        writer.add_scalar("rollout/mse_first50", float(mse_per_step[:50].mean()), cfg.epochs)
-
-    fig_roll = plot_rollout(
-        y_true=y_true_roll_u,
-        y_pred=y_pred_roll_u,
-        mse_per_step=mse_per_step,
-        title=f"Free rollout (H={len(y_true_roll)})",
-        out_path=os.path.join(fig_dir, "free_rollout.png"),
-        dims=min(cfg.rollout_plot_dims, input_dim),
-    )
-    writer.add_figure("rollout/free", fig_roll, global_step=cfg.epochs)
-
-    # save a small json summary
-    summary = {
-        "best_val_mse": best_val,
-        "final_train_mse": final_train_mse,
-        "final_val_mse": final_val_mse,
-        "final_test_mse": final_test_mse,
-        "rollout_mse": rollout_mse,
-        "run_dir": run_dir,
-        "checkpoint_best": best_path,
-        "checkpoint_last": last_path,
-    }
-    with open(os.path.join(run_dir, "summary.json"), "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-
-    writer.flush()
-    writer.close()
-
-    # If you are running interactively, show figures (TkAgg path)
-    # (If Agg fallback occurred, show() might no-op; files are still saved.)
-    try:
-        plt.show()
-    except Exception:
-        pass
-
-    print("\nDone. Run TensorBoard with:")
-    print(f"  tensorboard --logdir {cfg.out_dir}")
-    print("Run dir:", run_dir)
-
-
-if __name__ == "__main__":
-    # Simple no-arg run; if you want argparse, tell me你常用的参数风格，我可以补上
-    cfg = TrainConfig()
-    main(cfg)
+    return records

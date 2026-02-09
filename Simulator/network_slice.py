@@ -1,6 +1,6 @@
-from scheduler import RoundRobinScheduler
-from traffic import TrafficGenerator
-from config import Config
+from Simulator.scheduler import RoundRobinScheduler
+from Simulator.traffic import TrafficGenerator
+from Simulator.config import Config
 import numpy as np
 
 class NetworkSlice:
@@ -43,23 +43,35 @@ class NetworkSlice:
         self.total_successful_packets = 0  # x_n_k = 1
         self.dropped_packets = 0
     
-    def generate_traffic(self, duration_slots):
+    def generate_traffic(self, duration_slots, start_slot=0):
         """
         Generate traffic for all users in this slice
         
         Args:
             duration_slots (int): Duration in slots
+            start_slot (int): Global slot number for start of this period
             
         Returns:
             list of Packet: All generated packets
         """
         all_packets = []
         for user_id in self.user_ids:
-            packets = self.traffic_generators[user_id].generate_arrivals(duration_slots)
+            packets = self.traffic_generators[user_id].generate_arrivals(
+                duration_slots,
+                start_slot=start_slot
+                )
             all_packets.extend(packets)
         
         # Sort by arrival time
         all_packets.sort(key=lambda p: p.arrival_time)
+
+        # if self.slice_name == 'Video':
+        #     print(f"\n  Video traffic generated:")
+        #     print(f"    Total packets: {len(all_packets)}")
+        #     if len(packets) > 0:
+        #         print(f"    First packet: arrival={packets[0].arrival_time}, size={packets[0].size}")
+        #         print(f"    Last packet: arrival={packets[-1].arrival_time}, size={packets[-1].size}")
+
         return all_packets
     
     def enqueue_packet(self, packet):

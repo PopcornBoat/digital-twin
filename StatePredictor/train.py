@@ -1,288 +1,455 @@
-# trainer_min.py
 from __future__ import annotations
 
+import os
 import json
 from dataclasses import dataclass, asdict
-from typing import Dict, List, Tuple, Optional, Any
+from typing import Dict, Any, Tuple, List
 
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
-from torchmetrics.regression import RelativeSquaredError
 
-# -----------------------------
-# 1) Utils: metrics
-# -----------------------------
-
-def mse_per_dim(y_pred: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
-    """
-    Per-dimension Mean Squared Error
-    Returns: (D,)
-    """
-    return ((y_pred - y_true) ** 2).mean(dim=0)
+from simulator_dataset import TransitionData, make_dataloaders
+from model import LSTMDigitalTwin
 
 
-def mae_per_dim(y_pred: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
-    """
-    Per-dimension Mean Absolute Error
-    Returns: (D,)
-    """
-    return (y_pred - y_true).abs().mean(dim=0)
+# =========================================================
+# Standardizer
+# =========================================================
+class Standardizer:
+    def __init__(self, eps: float = 1e-8):
+        self.eps = eps
+        self.mean_: np.ndarray | None = None
+        self.std_: np.ndarray | None = None
+
+    def fit(self, x: np.ndarray):
+        self.mean_ = x.mean(axis=0)
+        self.std_ = x.std(axis=0)
+        return self
+
+    def transform(self, x: np.ndarray) -> np.ndarray:
+        if self.mean_ is None or self.std_ is None:
+            raise RuntimeError("Standardizer not fitted")
+        return (x - self.mean_) / (self.std_ + self.eps)
+
+    def inverse_transform(self, x: np.ndarray) -> np.ndarray:
+        if self.mean_ is None or self.std_ is None:
+            raise RuntimeError("Standardizer not fitted")
+        return x * (self.std_ + self.eps) + self.mean_
+
+    def to_dict(self) -> Dict[str, Any]:
+        if self.mean_ is None or self.std_ is None:
+            raise RuntimeError("Standardizer not fitted")
+        return {
+            "eps": self.eps,
+            "mean": self.mean_.tolist(),
+            "std": self.std_.tolist(),
+        }
+
+    @staticmethod
+    def from_dict(d: Dict[str, Any]) -> "Standardizer":
+        s = Standardizer(eps=float(d["eps"]))
+        s.mean_ = np.asarray(d["mean"], dtype=np.float32)
+        s.std_ = np.asarray(d["std"], dtype=np.float32)
+        return s
 
 
-def r2_per_dim(
-    y_pred: torch.Tensor,
-    y_true: torch.Tensor,
-    eps: float = 1e-8,
-) -> torch.Tensor:
-    """
-    Per-dimension R^2 score.
-
-    R^2 = 1 - SS_res / SS_tot
-
-    Returns: (D,)
-    """
-    # residual sum of squares
-    ss_res = ((y_true - y_pred) ** 2).sum(dim=0)
-
-    # total sum of squares
-    mean_true = y_true.mean(dim=0, keepdim=True)
-    ss_tot = ((y_true - mean_true) ** 2).sum(dim=0)
-
-    return 1.0 - ss_res / (ss_tot + eps)
+def save_scalers(
+    out_path: str,
+    x_scaler: Standardizer,
+    s_scaler: Standardizer,
+    r_scaler: Standardizer,
+):
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "x_scaler": x_scaler.to_dict(),
+                "s_scaler": s_scaler.to_dict(),
+                "r_scaler": r_scaler.to_dict(),
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
 
 
-def metric_per_dim(
-    y_pred: torch.Tensor,
-    y_true: torch.Tensor,
-    metric: str = "mse",
-) -> torch.Tensor:
-    """
-    Unified per-dimension metric selector.
-
-    metric:
-      - "mse"
-      - "mae"
-      - "r2"
-    """
-    metric = metric.lower()
-
-    if metric == "mse":
-        return mse_per_dim(y_pred, y_true)
-    elif metric == "mae":
-        return mae_per_dim(y_pred, y_true)
-    elif metric in {"r2", "r_squared", "r2_score"}:
-        return r2_per_dim(y_pred, y_true)
-    else:
-        raise ValueError(f"Unknown metric: {metric}")
+def load_scalers(path: str):
+    with open(path, "r", encoding="utf-8") as f:
+        d = json.load(f)
+    x_scaler = Standardizer.from_dict(d["x_scaler"])
+    s_scaler = Standardizer.from_dict(d["s_scaler"])
+    r_scaler = Standardizer.from_dict(d["r_scaler"])
+    return x_scaler, s_scaler, r_scaler
 
 
-def to_list(x: torch.Tensor) -> List[float]:
-    return x.detach().cpu().float().tolist()
-
-
-# -----------------------------
-# 2) Records
-# -----------------------------
-
+# =========================================================
+# Stats
+# =========================================================
 @dataclass
-class SplitEpochRecord:
-    split: str                 # train/val/test
-    epoch: int
-    loss_mse: float            # overall MSE (scalar)
-    mse_per_dim: List[float]   # (D,)
-    mae_per_dim: List[float]   # (D,)
-
-    # true/pred summary (means across all samples)
-    true_mean: List[float]     # (D,)
-    pred_mean: List[float]     # (D,)
-
-    # A small sample of true/pred pairs for debugging (first N items)
-    sample_true: List[List[float]]  # (N, D)
-    sample_pred: List[List[float]]  # (N, D)
+class TrainStats:
+    epoch: List[int]
+    train_total_loss: List[float]
+    train_state_loss: List[float]
+    train_reward_loss: List[float]
+    val_total_loss: List[float]
+    val_state_loss: List[float]
+    val_reward_loss: List[float]
 
 
-# -----------------------------
-# 3) One pass: train or eval
-# -----------------------------
+# =========================================================
+# Data preparation
+# =========================================================
+def contiguous_split_arrays(
+    states: np.ndarray,
+    actions: np.ndarray,
+    rewards: np.ndarray,
+    next_states: np.ndarray,
+    split: Tuple[float, float, float],
+):
+    if not np.isclose(sum(split), 1.0):
+        raise ValueError("split ratios must sum to 1.0")
 
+    T = states.shape[0]
+    n_train = int(T * split[0])
+    n_val = int(T * split[1])
+
+    train = (
+        states[:n_train],
+        actions[:n_train],
+        rewards[:n_train],
+        next_states[:n_train],
+    )
+    val = (
+        states[n_train:n_train + n_val],
+        actions[n_train:n_train + n_val],
+        rewards[n_train:n_train + n_val],
+        next_states[n_train:n_train + n_val],
+    )
+    test = (
+        states[n_train + n_val:],
+        actions[n_train + n_val:],
+        rewards[n_train + n_val:],
+        next_states[n_train + n_val:],
+    )
+    return train, val, test
+
+
+def apply_scalers_to_data(
+    data: TransitionData,
+    split: Tuple[float, float, float] = (0.7, 0.15, 0.15),
+):
+    train, val, test = contiguous_split_arrays(
+        data.states, data.actions, data.rewards, data.next_states, split
+    )
+
+    train_s, train_a, train_r, train_sn = train
+    val_s, val_a, val_r, val_sn = val
+    test_s, test_a, test_r, test_sn = test
+
+    train_x = np.concatenate([train_s, train_a], axis=-1).astype(np.float32)
+    val_x = np.concatenate([val_s, val_a], axis=-1).astype(np.float32)
+    test_x = np.concatenate([test_s, test_a], axis=-1).astype(np.float32)
+
+    x_scaler = Standardizer().fit(train_x)
+    s_scaler = Standardizer().fit(train_sn.astype(np.float32))
+    r_scaler = Standardizer().fit(train_r.astype(np.float32))
+
+    def _transform_split(s, a, r, sn):
+        x = np.concatenate([s, a], axis=-1).astype(np.float32)
+        x = x_scaler.transform(x)
+        s_norm = x[:, :s.shape[1]]
+        a_norm = x[:, s.shape[1]:]
+        r_norm = r_scaler.transform(r.astype(np.float32))
+        sn_norm = s_scaler.transform(sn.astype(np.float32))
+        return s_norm, a_norm, r_norm, sn_norm
+
+    train_norm = _transform_split(train_s, train_a, train_r, train_sn)
+    val_norm = _transform_split(val_s, val_a, val_r, val_sn)
+    test_norm = _transform_split(test_s, test_a, test_r, test_sn)
+
+    return train_norm, val_norm, test_norm, x_scaler, s_scaler, r_scaler
+
+
+class PreNormalizedTransitionDataset(torch.utils.data.Dataset):
+    def __init__(
+        self,
+        states: np.ndarray,
+        actions: np.ndarray,
+        rewards: np.ndarray,
+        next_states: np.ndarray,
+    ):
+        self.states = np.asarray(states, dtype=np.float32)
+        self.actions = np.asarray(actions, dtype=np.float32)
+        self.rewards = np.asarray(rewards, dtype=np.float32)
+        self.next_states = np.asarray(next_states, dtype=np.float32)
+
+    def __len__(self):
+        return self.states.shape[0]
+
+    def __getitem__(self, idx: int):
+        return (
+            torch.from_numpy(self.states[idx]),
+            torch.from_numpy(self.actions[idx]),
+            torch.from_numpy(self.rewards[idx]),
+            torch.from_numpy(self.next_states[idx]),
+        )
+
+
+def make_normalized_dataloaders(
+    data: TransitionData,
+    batch_size: int,
+    split: Tuple[float, float, float] = (0.7, 0.15, 0.15),
+):
+    train_norm, val_norm, test_norm, x_scaler, s_scaler, r_scaler = apply_scalers_to_data(data, split)
+
+    train_ds = PreNormalizedTransitionDataset(*train_norm)
+    val_ds = PreNormalizedTransitionDataset(*val_norm)
+    test_ds = PreNormalizedTransitionDataset(*test_norm)
+
+    train_loader = torch.utils.data.DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0)
+    val_loader = torch.utils.data.DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
+    test_loader = torch.utils.data.DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=0)
+
+    return train_loader, val_loader, test_loader, x_scaler, s_scaler, r_scaler
+
+
+# =========================================================
+# Eval helper
+# =========================================================
 @torch.no_grad()
-def _collect_predictions(
+def evaluate_model(
     model: nn.Module,
-    loader: DataLoader,
+    loader: torch.utils.data.DataLoader,
     device: torch.device,
-    max_samples_for_pairs: int = 32,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Collect all preds/targets across loader (for metrics + means).
-    Returns:
-      y_pred_all: (N, D)
-      y_true_all: (N, D)
-    """
+    reward_loss_weight: float = 1.0,
+):
     model.eval()
-    preds = []
-    trues = []
-    for x_seq, y_true in loader:
-        x_seq = x_seq.to(device)
-        y_true = y_true.to(device)
-        y_pred = model(x_seq)
-
-        preds.append(y_pred)
-        trues.append(y_true)
-
-    y_pred_all = torch.cat(preds, dim=0)
-    y_true_all = torch.cat(trues, dim=0)
-
-    return y_pred_all, y_true_all
-
-
-def run_one_epoch(
-    model: nn.Module,
-    loader: DataLoader,
-    optimizer: Optional[torch.optim.Optimizer],
-    device: torch.device,
-    loss_fn: nn.Module,
-) -> float:
-    """
-    If optimizer is provided -> train mode, else eval-only pass.
-    Returns mean loss over batches.
-    """
-    is_train = optimizer is not None
-    model.train(is_train)
+    mse_loss = nn.MSELoss()
 
     total_loss = 0.0
+    total_state_loss = 0.0
+    total_reward_loss = 0.0
     n_batches = 0
 
-    for x_seq, y_true in loader:
-        x_seq = x_seq.to(device)
-        y_true = y_true.to(device)
+    for s_t, a_t, r_t, s_next in loader:
+        s_t = s_t.to(device).float()
+        a_t = a_t.to(device).float()
+        r_t = r_t.to(device).float()
+        s_next = s_next.to(device).float()
 
-        if is_train:
-            optimizer.zero_grad(set_to_none=True)
+        s_pred, r_pred = model(s_t, a_t, h=None)
 
-        y_pred = model(x_seq)
-        loss = loss_fn(y_pred, y_true)
+        loss_state = mse_loss(s_pred, s_next)
+        loss_reward = mse_loss(r_pred, r_t)
+        loss = loss_state + reward_loss_weight * loss_reward
 
-        if is_train:
+        total_loss += float(loss.item())
+        total_state_loss += float(loss_state.item())
+        total_reward_loss += float(loss_reward.item())
+        n_batches += 1
+
+    if n_batches == 0:
+        raise RuntimeError("Empty loader in evaluate_model")
+
+    return {
+        "total_loss": total_loss / n_batches,
+        "state_loss": total_state_loss / n_batches,
+        "reward_loss": total_reward_loss / n_batches,
+    }
+
+
+# =========================================================
+# Train entry
+# =========================================================
+def train_and_save(
+    data: TransitionData,
+    out_dir: str,
+    batch_size: int = 128,
+    epochs: int = 50,
+    lr: float = 1e-3,
+    hidden_dim: int = 64,
+    num_layers: int = 1,
+    reward_loss_weight: float = 1.0,
+    split: Tuple[float, float, float] = (0.7, 0.15, 0.15),
+    seed: int = 0,
+    device: str = "cpu",
+):
+    os.makedirs(out_dir, exist_ok=True)
+
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    device_t = torch.device(device)
+
+    # loaders + scalers
+    train_loader, val_loader, test_loader, x_scaler, s_scaler, r_scaler = make_normalized_dataloaders(
+        data=data,
+        batch_size=batch_size,
+        split=split,
+    )
+
+    state_dim = int(data.states.shape[1])
+    action_dim = int(data.actions.shape[1])
+
+    model = LSTMDigitalTwin(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        hidden_dim=hidden_dim,
+        num_layers=num_layers,
+    ).to(device_t)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    mse_loss = nn.MSELoss()
+
+    stats = TrainStats(
+        epoch=[],
+        train_total_loss=[],
+        train_state_loss=[],
+        train_reward_loss=[],
+        val_total_loss=[],
+        val_state_loss=[],
+        val_reward_loss=[],
+    )
+
+    for epoch in range(epochs):
+        model.train()
+
+        running_total = 0.0
+        running_state = 0.0
+        running_reward = 0.0
+        n_batches = 0
+
+        for s_t, a_t, r_t, s_next in train_loader:
+            s_t = s_t.to(device_t).float()
+            a_t = a_t.to(device_t).float()
+            r_t = r_t.to(device_t).float()
+            s_next = s_next.to(device_t).float()
+
+            s_pred, r_pred = model(s_t, a_t, h=None)
+
+            loss_state = mse_loss(s_pred, s_next)
+            loss_reward = mse_loss(r_pred, r_t)
+            loss = loss_state + reward_loss_weight * loss_reward
+
+            optimizer.zero_grad()
             loss.backward()
             optimizer.step()
 
-        total_loss += float(loss.detach().cpu().item())
-        n_batches += 1
+            running_total += float(loss.item())
+            running_state += float(loss_state.item())
+            running_reward += float(loss_reward.item())
+            n_batches += 1
 
-    return total_loss / max(n_batches, 1)
-
-
-def evaluate_and_record(
-    model: nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-    split: str,
-    epoch: int,
-    loss_fn: nn.Module,
-    max_pairs: int = 32,
-) -> SplitEpochRecord:
-    """
-    Compute:
-      - overall mse
-      - mse/mae per dim
-      - true/pred mean vectors
-      - a small sample of true/pred pairs
-    """
-    y_pred_all, y_true_all = _collect_predictions(model, loader, device)
-
-    loss_mse = float(loss_fn(y_pred_all, y_true_all).detach().cpu().item())
-    mse_d = mse_per_dim(y_pred_all, y_true_all)
-    mae_d = mae_per_dim(y_pred_all, y_true_all)
-
-    true_mean = y_true_all.mean(dim=0)
-    pred_mean = y_pred_all.mean(dim=0)
-
-    n = min(max_pairs, y_true_all.shape[0])
-    sample_true = y_true_all[:n].detach().cpu().float().tolist()
-    sample_pred = y_pred_all[:n].detach().cpu().float().tolist()
-
-    return SplitEpochRecord(
-        split=split,
-        epoch=epoch,
-        loss_mse=loss_mse,
-        mse_per_dim=to_list(mse_d),
-        mae_per_dim=to_list(mae_d),
-        true_mean=to_list(true_mean),
-        pred_mean=to_list(pred_mean),
-        sample_true=sample_true,
-        sample_pred=sample_pred,
-    )
-
-
-# -----------------------------
-# 4) Main training loop
-# -----------------------------
-
-def train_simple(
-    model: nn.Module,
-    train_ds,
-    val_ds,
-    test_ds,
-    *,
-    device: str = "cpu",
-    epochs: int = 20,
-    batch_size: int = 64,
-    lr: float = 1e-3,
-    num_workers: int = 0,
-    log_path: str = "train_log.jsonl",
-    max_pairs: int = 32,
-) -> List[SplitEpochRecord]:
-    """
-    Simple training pipeline:
-      - trains on train_ds
-      - records train/val/test metrics each epoch
-      - writes JSONL log (one record per split per epoch)
-
-    Returns list of records in memory too.
-    """
-    dev = torch.device(device)
-    model.to(dev)
-
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    loss_fn = nn.MSELoss()
-
-    records: List[SplitEpochRecord] = []
-
-    # overwrite log
-    with open(log_path, "w", encoding="utf-8") as f:
-        f.write("")
-
-    for epoch in range(1, epochs + 1):
-        # 1) train update pass (loss only)
-        train_loss = run_one_epoch(model, train_loader, optimizer, dev, loss_fn)
-
-        # 2) detailed records for each split (true/pred + per-dim)
-        rec_train = evaluate_and_record(model, train_loader, dev, "train", epoch, loss_fn, max_pairs=max_pairs)
-        rec_val = evaluate_and_record(model, val_loader, dev, "val", epoch, loss_fn, max_pairs=max_pairs)
-        rec_test = evaluate_and_record(model, test_loader, dev, "test", epoch, loss_fn, max_pairs=max_pairs)
-
-        # (optional) keep the simple train pass loss too
-        # Overwrite rec_train.loss_mse? no, keep both if you want
-        # For now we keep rec_train.loss_mse (computed from full set).
-        # If you need batch-avg training loss: print train_loss.
-        print(
-            f"Epoch {epoch:03d} | "
-            f"train_mse={rec_train.loss_mse:.6f} (batch_avg={train_loss:.6f}) | "
-            f"val_mse={rec_val.loss_mse:.6f} | "
-            f"test_mse={rec_test.loss_mse:.6f}"
+        train_metrics = {
+            "total_loss": running_total / max(n_batches, 1),
+            "state_loss": running_state / max(n_batches, 1),
+            "reward_loss": running_reward / max(n_batches, 1),
+        }
+        val_metrics = evaluate_model(
+            model=model,
+            loader=val_loader,
+            device=device_t,
+            reward_loss_weight=reward_loss_weight,
         )
 
-        # 3) write JSONL
-        with open(log_path, "a", encoding="utf-8") as f:
-            for rec in (rec_train, rec_val, rec_test):
-                f.write(json.dumps(asdict(rec)) + "\n")
+        stats.epoch.append(epoch)
+        stats.train_total_loss.append(train_metrics["total_loss"])
+        stats.train_state_loss.append(train_metrics["state_loss"])
+        stats.train_reward_loss.append(train_metrics["reward_loss"])
+        stats.val_total_loss.append(val_metrics["total_loss"])
+        stats.val_state_loss.append(val_metrics["state_loss"])
+        stats.val_reward_loss.append(val_metrics["reward_loss"])
 
-        records.extend([rec_train, rec_val, rec_test])
+        print(
+            f"[TRAIN] Epoch {epoch:03d} | "
+            f"train_total={train_metrics['total_loss']:.6f} | "
+            f"train_state={train_metrics['state_loss']:.6f} | "
+            f"train_reward={train_metrics['reward_loss']:.6f} | "
+            f"val_total={val_metrics['total_loss']:.6f}"
+        )
 
-    return records
+    test_metrics = evaluate_model(
+        model=model,
+        loader=test_loader,
+        device=device_t,
+        reward_loss_weight=reward_loss_weight,
+    )
+
+    # save model
+    ckpt_path = os.path.join(out_dir, "model.pt")
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "model_config": {
+                "state_dim": state_dim,
+                "action_dim": action_dim,
+                "hidden_dim": hidden_dim,
+                "num_layers": num_layers,
+            },
+        },
+        ckpt_path,
+    )
+
+    # save config
+    with open(os.path.join(out_dir, "model_config.json"), "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "state_dim": state_dim,
+                "action_dim": action_dim,
+                "hidden_dim": hidden_dim,
+                "num_layers": num_layers,
+                "batch_size": batch_size,
+                "epochs": epochs,
+                "lr": lr,
+                "reward_loss_weight": reward_loss_weight,
+                "split": split,
+                "seed": seed,
+                "device": str(device_t),
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    # save scalers
+    save_scalers(os.path.join(out_dir, "scalers.json"), x_scaler, s_scaler, r_scaler)
+
+    # save train stats
+    with open(os.path.join(out_dir, "train_stats.json"), "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                **asdict(stats),
+                "test_total_loss": test_metrics["total_loss"],
+                "test_state_loss": test_metrics["state_loss"],
+                "test_reward_loss": test_metrics["reward_loss"],
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    print(f"[TRAIN] Saved model to {ckpt_path}")
+    print(f"[TRAIN] Saved stats to {os.path.join(out_dir, 'train_stats.json')}")
+
+    return model, stats
+
+
+# =========================================================
+# Load helper
+# =========================================================
+def load_trained_model(model_dir: str, device: str = "cpu"):
+    ckpt_path = os.path.join(model_dir, "model.pt")
+    if not os.path.exists(ckpt_path):
+        raise FileNotFoundError(f"Model checkpoint not found: {ckpt_path}")
+
+    ckpt = torch.load(ckpt_path, map_location=device)
+    cfg = ckpt["model_config"]
+
+    model = LSTMDigitalTwin(**cfg).to(device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+
+    x_scaler, s_scaler, r_scaler = load_scalers(os.path.join(model_dir, "scalers.json"))
+
+    return model, cfg, x_scaler, s_scaler, r_scaler

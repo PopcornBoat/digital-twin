@@ -1,0 +1,17 @@
+{
+  "state_dim": 3,
+  "action_dim": 3,
+  "hidden_dim": 64,
+  "num_layers": 1,
+  "batch_size": 128,
+  "epochs": 5000,
+  "lr": 0.001,
+  "reward_loss_weight": 1.0,
+  "split": [
+    0.7,
+    0.15,
+    0.15
+  ],
+  "seed": 0,
+  "device": "cpu"
+}

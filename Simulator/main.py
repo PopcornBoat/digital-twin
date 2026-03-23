@@ -108,7 +108,7 @@ if __name__ == "__main__":
 
     env = NetworkSlicingGymContinuous()
 
-    # 加载训练好的 agent
+    # load trained agent
     agent = PPO.load("models/PPO-Network-Slicing")
 
     obs, _ = env.reset()

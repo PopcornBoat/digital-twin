@@ -86,15 +86,27 @@ def load_scalers(path: str):
 # =========================================================
 # Stats
 # =========================================================
+
 @dataclass
 class TrainStats:
     epoch: List[int]
+
     train_total_loss: List[float]
     train_state_loss: List[float]
     train_reward_loss: List[float]
+    train_state_dim_loss: List[List[float]]   # [[dim0, dim1, dim2], ...]
+
     val_total_loss: List[float]
     val_state_loss: List[float]
     val_reward_loss: List[float]
+    val_state_dim_loss: List[List[float]]     # [[dim0, dim1, dim2], ...]
+
+    test_total_loss: float
+    test_state_loss: float
+    test_reward_loss: float
+    test_state_dim_loss: List[float]
+
+    reward_loss_weight: float
 
 
 # =========================================================
@@ -217,20 +229,30 @@ def make_normalized_dataloaders(
 # =========================================================
 # Eval helper
 # =========================================================
+def per_dim_mse(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """
+    pred, target: [B, D]
+    return: [D]
+    """
+    return ((pred - target) ** 2).mean(dim=0)
+
+
 @torch.no_grad()
 def evaluate_model(
-    model: nn.Module,
-    loader: torch.utils.data.DataLoader,
-    device: torch.device,
+    model,
+    loader,
+    device,
     reward_loss_weight: float = 1.0,
 ):
     model.eval()
-    mse_loss = nn.MSELoss()
 
-    total_loss = 0.0
-    total_state_loss = 0.0
-    total_reward_loss = 0.0
+    running_total = 0.0
+    running_state = 0.0
+    running_reward = 0.0
+    running_state_dim = None
     n_batches = 0
+
+    mse_loss = nn.MSELoss()
 
     for s_t, a_t, r_t, s_next in loader:
         s_t = s_t.to(device).float()
@@ -244,18 +266,26 @@ def evaluate_model(
         loss_reward = mse_loss(r_pred, r_t)
         loss = loss_state + reward_loss_weight * loss_reward
 
-        total_loss += float(loss.item())
-        total_state_loss += float(loss_state.item())
-        total_reward_loss += float(loss_reward.item())
+        loss_state_dim = per_dim_mse(s_pred, s_next).detach().cpu().numpy()
+
+        running_total += float(loss.item())
+        running_state += float(loss_state.item())
+        running_reward += float(loss_reward.item())
+
+        if running_state_dim is None:
+            running_state_dim = np.zeros_like(loss_state_dim, dtype=np.float64)
+        running_state_dim += loss_state_dim
+
         n_batches += 1
 
     if n_batches == 0:
-        raise RuntimeError("Empty loader in evaluate_model")
+        raise ValueError("Empty loader in evaluate_model")
 
     return {
-        "total_loss": total_loss / n_batches,
-        "state_loss": total_state_loss / n_batches,
-        "reward_loss": total_reward_loss / n_batches,
+        "total_loss": running_total / n_batches,
+        "state_loss": running_state / n_batches,
+        "reward_loss": running_reward / n_batches,
+        "state_dim_loss": (running_state_dim / n_batches).tolist(),
     }
 
 
@@ -282,7 +312,6 @@ def train_and_save(
 
     device_t = torch.device(device)
 
-    # loaders + scalers
     train_loader, val_loader, test_loader, x_scaler, s_scaler, r_scaler = make_normalized_dataloaders(
         data=data,
         batch_size=batch_size,
@@ -304,12 +333,23 @@ def train_and_save(
 
     stats = TrainStats(
         epoch=[],
+
         train_total_loss=[],
         train_state_loss=[],
         train_reward_loss=[],
+        train_state_dim_loss=[],
+
         val_total_loss=[],
         val_state_loss=[],
         val_reward_loss=[],
+        val_state_dim_loss=[],
+
+        test_total_loss=0.0,
+        test_state_loss=0.0,
+        test_reward_loss=0.0,
+        test_state_dim_loss=[],
+
+        reward_loss_weight=reward_loss_weight,
     )
 
     for epoch in range(epochs):
@@ -318,6 +358,7 @@ def train_and_save(
         running_total = 0.0
         running_state = 0.0
         running_reward = 0.0
+        running_state_dim = np.zeros(state_dim, dtype=np.float64)
         n_batches = 0
 
         for s_t, a_t, r_t, s_next in train_loader:
@@ -332,6 +373,8 @@ def train_and_save(
             loss_reward = mse_loss(r_pred, r_t)
             loss = loss_state + reward_loss_weight * loss_reward
 
+            loss_state_dim = per_dim_mse(s_pred, s_next)
+
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
@@ -339,13 +382,17 @@ def train_and_save(
             running_total += float(loss.item())
             running_state += float(loss_state.item())
             running_reward += float(loss_reward.item())
+            running_state_dim += loss_state_dim.detach().cpu().numpy()
+
             n_batches += 1
 
         train_metrics = {
             "total_loss": running_total / max(n_batches, 1),
             "state_loss": running_state / max(n_batches, 1),
             "reward_loss": running_reward / max(n_batches, 1),
+            "state_dim_loss": (running_state_dim / max(n_batches, 1)).tolist(),
         }
+
         val_metrics = evaluate_model(
             model=model,
             loader=val_loader,
@@ -354,12 +401,16 @@ def train_and_save(
         )
 
         stats.epoch.append(epoch)
+
         stats.train_total_loss.append(train_metrics["total_loss"])
         stats.train_state_loss.append(train_metrics["state_loss"])
         stats.train_reward_loss.append(train_metrics["reward_loss"])
+        stats.train_state_dim_loss.append(train_metrics["state_dim_loss"])
+
         stats.val_total_loss.append(val_metrics["total_loss"])
         stats.val_state_loss.append(val_metrics["state_loss"])
         stats.val_reward_loss.append(val_metrics["reward_loss"])
+        stats.val_state_dim_loss.append(val_metrics["state_dim_loss"])
 
         print(
             f"[TRAIN] Epoch {epoch:03d} | "
@@ -376,7 +427,11 @@ def train_and_save(
         reward_loss_weight=reward_loss_weight,
     )
 
-    # save model
+    stats.test_total_loss = float(test_metrics["total_loss"])
+    stats.test_state_loss = float(test_metrics["state_loss"])
+    stats.test_reward_loss = float(test_metrics["reward_loss"])
+    stats.test_state_dim_loss = list(test_metrics["state_dim_loss"])
+
     ckpt_path = os.path.join(out_dir, "model.pt")
     torch.save(
         {
@@ -391,7 +446,6 @@ def train_and_save(
         ckpt_path,
     )
 
-    # save config
     with open(os.path.join(out_dir, "model_config.json"), "w", encoding="utf-8") as f:
         json.dump(
             {
@@ -412,22 +466,10 @@ def train_and_save(
             ensure_ascii=False,
         )
 
-    # save scalers
     save_scalers(os.path.join(out_dir, "scalers.json"), x_scaler, s_scaler, r_scaler)
 
-    # save train stats
     with open(os.path.join(out_dir, "train_stats.json"), "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                **asdict(stats),
-                "test_total_loss": test_metrics["total_loss"],
-                "test_state_loss": test_metrics["state_loss"],
-                "test_reward_loss": test_metrics["reward_loss"],
-            },
-            f,
-            indent=2,
-            ensure_ascii=False,
-        )
+        json.dump(asdict(stats), f, indent=2, ensure_ascii=False)
 
     print(f"[TRAIN] Saved model to {ckpt_path}")
     print(f"[TRAIN] Saved stats to {os.path.join(out_dir, 'train_stats.json')}")

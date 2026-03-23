@@ -2,6 +2,6 @@
   "source": "network_slicing_simulator",
   "policy": "random",
   "agent_name": "random policy",
-  "num_steps": 10000,
+  "num_steps": 20000,
   "seed": 0
 }
